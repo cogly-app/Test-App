@@ -69,10 +69,9 @@ jobs:
               dist/*.yml
           # Batch 330: a Mac user had nothing to open - there was no mac target and no job to build
           # one. The dmg is the installer; the zip is what electron-updater reads on macOS.
-          # Batch 336: pinned rather than 'latest'. On the newest runner image the dmg step fails -
-          # hdiutil cannot create its image and then cannot detach the one it mounted - and a tag run
-          # produced no macOS artifact at all. macos-15 is the image where the step is known to work.
-          - os: macos-15
+          # One run with 'latest' instead of the pinned macos-15, to find out whether the pin is why
+          # the macOS job never got a machine. Nothing else in this file changed.
+          - os: macos-latest
             name: macos
             command: npx electron-builder --mac --publish never
             artifacts: |
