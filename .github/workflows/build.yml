@@ -1,0 +1,233 @@
+name: build
+
+# Public build harness. This repository contains this workflow file and nothing else: the source
+# is the private repository, checked out at run time with a token kept as a secret. Nothing is
+# published: no release, no push, no gh call. The artifacts are attached to the workflow run.
+#
+# Standard runners are free on a public repository, which is why the build lives here.
+#
+# Runs on a version tag (v0.1.0) and on demand from the Actions tab.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: typecheck and tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Batch 337: this public repository holds the workflow and nothing else. The source is the
+          # private repository, checked out with a token kept as a secret, at the same tag name, so a
+          # tag here names the same commit there. persist-credentials is off so the token is not left
+          # in .git/config for later steps to find.
+          repository: cogly-app/cogly-push-test-20261218
+          ref: ${{ github.ref_name }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+  package:
+    name: package ${{ matrix.name }}
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows
+            command: npx electron-builder --win --publish never
+            artifacts: |
+              dist/*.exe
+              dist/*.exe.blockmap
+              dist/*.yml
+          - os: ubuntu-latest
+            name: linux
+            command: npx electron-builder --linux --publish never
+            artifacts: |
+              dist/*.AppImage
+              dist/*.deb
+              dist/*.yml
+          # Batch 330: a Mac user had nothing to open - there was no mac target and no job to build
+          # one. The dmg is the installer; the zip is what electron-updater reads on macOS.
+          # Batch 336: pinned rather than 'latest'. On the newest runner image the dmg step fails -
+          # hdiutil cannot create its image and then cannot detach the one it mounted - and a tag run
+          # produced no macOS artifact at all. macos-15 is the image where the step is known to work.
+          - os: macos-15
+            name: macos
+            command: npx electron-builder --mac --publish never
+            artifacts: |
+              dist/*.dmg
+              dist/*-mac-*.zip
+              dist/*-mac-*.zip.blockmap
+              dist/*.yml
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Batch 337: this public repository holds the workflow and nothing else. The source is the
+          # private repository, checked out with a token kept as a secret, at the same tag name, so a
+          # tag here names the same commit there. persist-credentials is off so the token is not left
+          # in .git/config for later steps to find.
+          repository: cogly-app/cogly-push-test-20261218
+          ref: ${{ github.ref_name }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # A tag is the version: v0.2.0 packages as 0.2.0 without editing package.json by hand.
+      - name: take the version from the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: npm version "${GITHUB_REF_NAME#v}" --no-git-tag-version --allow-same-version
+      - run: npm run build
+      - name: package
+        if: matrix.name != 'macos'
+        run: ${{ matrix.command }}
+        env:
+          # Nothing here may publish; --publish never plus an empty token keeps it that way.
+          GH_TOKEN: ''
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      # Batch 336: the dmg step on a macOS runner is the one part of this workflow that fails on its
+      # own, not on our code. The runner leaves disk images attached, hdiutil then cannot create the
+      # image it wants, and electron-builder's own five retries all hit the same stuck device - so a
+      # tag produced Windows and Linux installers and nothing for macOS. Detach what is left over
+      # before the build, and if it still fails, clear and try again rather than losing the release.
+      - name: clear any disk image left attached
+        if: matrix.name == 'macos'
+        shell: bash
+        run: |
+          hdiutil info | awk '/^\/dev\/disk/ {print $1}' | sort -u | while read -r dev; do
+            echo "detaching $dev"
+            hdiutil detach -force "$dev" || true
+          done
+          echo "--- images still attached:"
+          hdiutil info | awk '/^\/dev\/disk/ {print $1}' | sort -u || true
+      - name: package (macOS)
+        if: matrix.name == 'macos'
+        shell: bash
+        run: |
+          set -o pipefail
+          # Batch 336: the dmg target fails on GitHub's macOS runners (hdiutil create, exit 1, its own
+          # five retries hitting the same stuck device). The app bundles and the zips it produces are
+          # good, so a failure here is not allowed to throw them away; the next step builds any dmg
+          # that is missing and fails the job if it cannot.
+          npx electron-builder --mac --publish never || echo "::warning::electron-builder exited non-zero; checking what it produced"
+          ls -l dist || true
+        env:
+          GH_TOKEN: ''
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          # Batch 336: hdiutil runs with -quiet inside electron-builder, so its reason was lost. This
+          # makes it say what went wrong.
+          DEBUG: 'electron-builder'
+          DEBUG_DMG: 'true'
+          ELECTRON_BUILDER_VERBOSE: 'true'
+      - name: build any dmg electron-builder could not
+        if: matrix.name == 'macos'
+        shell: bash
+        run: |
+          version=$(node -p "require('./package.json').version")
+          echo "--- disk before:"
+          df -h / || true
+          for pair in "dist/mac:x64" "dist/mac-arm64:arm64"; do
+            app="${pair%%:*}/Cogly.app"
+            arch="${pair##*:}"
+            out="dist/Cogly-${version}-mac-${arch}.dmg"
+            # Built here every time, whether or not electron-builder produced one, so the image is
+            # the same on every run and this path is exercised rather than hoped for.
+            echo "--- building $out from $app"
+            # The image has to open on the app and a way into Applications, or the person who
+            # double-clicks it has nothing to drag. ditto keeps the bundle's own attributes.
+            stage=$(mktemp -d)
+            ditto "$app" "$stage/Cogly.app"
+            ln -s /Applications "$stage/Applications"
+            ls -la "$stage"
+            built=0
+            for fs in APFS JHFS+ HFS+; do
+              rm -f "/tmp/cogly-${arch}.dmg"
+              echo "--- hdiutil create -fs $fs"
+              if hdiutil create -srcfolder "$stage" -volname "Cogly ${version}" -anyowners -nospotlight -format UDZO -fs "$fs" "/tmp/cogly-${arch}.dmg"; then
+                built=1
+                break
+              fi
+            done
+            if [ "$built" != "1" ]; then
+              echo "no filesystem worked for $arch"
+              exit 1
+            fi
+            hdiutil verify "/tmp/cogly-${arch}.dmg"
+            rm -rf "$stage"
+            mv "/tmp/cogly-${arch}.dmg" "$out"
+          done
+          ls -l dist/*.dmg
+      # The Windows job's artifact is the NSIS installer itself (electron-builder.yml sets the nsis
+      # target and the artifact name), so the download from the run is the file a user installs.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cogly-${{ matrix.name }}-${{ github.ref_name }}
+          path: ${{ matrix.artifacts }}
+          if-no-files-found: error
+
+  # Batch 331: one checksums file for the whole release, not one per platform. Every installer and
+  # bundle the three jobs produced is collected here and hashed into SHA256SUMS-<version>.txt, which
+  # is the file a person runs `sha256sum -c` against after downloading.
+  checksums:
+    name: checksums for every artifact
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Batch 337: this public repository holds the workflow and nothing else. The source is the
+          # private repository, checked out with a token kept as a secret, at the same tag name, so a
+          # tag here names the same commit there. persist-credentials is off so the token is not left
+          # in .git/config for later steps to find.
+          repository: cogly-app/cogly-push-test-20261218
+          ref: ${{ github.ref_name }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      # Same rule as the packaging jobs: a tag is the version, so the file name matches the files.
+      - name: take the version from the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: npm version "${GITHUB_REF_NAME#v}" --no-git-tag-version --allow-same-version
+      - name: hash every artifact
+        run: node scripts/release-checksums.mjs --dir artifacts --out artifacts
+      - name: show what it covers
+        run: cat artifacts/SHA256SUMS-*.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cogly-checksums-${{ github.ref_name }}
+          path: artifacts/SHA256SUMS-*.txt
+          if-no-files-found: error
+          retention-days: 30
