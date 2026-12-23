@@ -90,46 +90,42 @@ jobs:
       - run: npm run typecheck
       - run: npm test
 
+  select-platforms:
+    name: select package platforms
+    needs: verify
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - id: set-matrix
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BUILD_WINDOWS: ${{ inputs.build_windows }}
+          BUILD_LINUX: ${{ inputs.build_linux }}
+          BUILD_MACOS: ${{ inputs.build_macos }}
+        run: |
+          entries=()
+          if [[ "$EVENT_NAME" != "workflow_dispatch" || "$BUILD_WINDOWS" == "true" ]]; then
+            entries+=("{\"os\":\"windows-latest\",\"name\":\"windows\",\"command\":\"npx electron-builder --win --publish never\",\"artifacts\":\"dist/*.exe\ndist/*.exe.blockmap\ndist/*.yml\"}")
+          fi
+          if [[ "$EVENT_NAME" != "workflow_dispatch" || "$BUILD_LINUX" == "true" ]]; then
+            entries+=("{\"os\":\"ubuntu-latest\",\"name\":\"linux\",\"command\":\"npx electron-builder --linux --publish never\",\"artifacts\":\"dist/*.AppImage\ndist/*.deb\ndist/*.yml\"}")
+          fi
+          if [[ "$EVENT_NAME" != "workflow_dispatch" || "$BUILD_MACOS" == "true" ]]; then
+            entries+=("{\"os\":\"macos-latest\",\"name\":\"macos\",\"command\":\"npx electron-builder --mac --publish never\",\"artifacts\":\"dist/*.dmg\ndist/*-mac-*.zip\ndist/*-mac-*.zip.blockmap\ndist/*.yml\"}")
+          fi
+          matrix=$(printf '{"include":[%s]}' "$(IFS=,; echo "${entries[*]}")")
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
   package:
     name: package ${{ matrix.name }}
-    needs: verify
-    if: >-
-      github.event_name != 'workflow_dispatch' ||
-      (matrix.name == 'windows' && inputs.build_windows) ||
-      (matrix.name == 'linux' && inputs.build_linux) ||
-      (matrix.name == 'macos' && inputs.build_macos)
+    needs: [verify, select-platforms]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            name: windows
-            command: npx electron-builder --win --publish never
-            artifacts: |
-              dist/*.exe
-              dist/*.exe.blockmap
-              dist/*.yml
-          - os: ubuntu-latest
-            name: linux
-            command: npx electron-builder --linux --publish never
-            artifacts: |
-              dist/*.AppImage
-              dist/*.deb
-              dist/*.yml
-          # Batch 330: a Mac user had nothing to open - there was no mac target and no job to build
-          # one. The dmg is the installer; the zip is what electron-updater reads on macOS.
-          # Manual runs default to Windows and Linux; macOS remains selectable.
-          # Tag pushes still build all three platforms.
-          - os: macos-latest
-            name: macos
-            command: npx electron-builder --mac --publish never
-            artifacts: |
-              dist/*.dmg
-              dist/*-mac-*.zip
-              dist/*-mac-*.zip.blockmap
-              dist/*.yml
+      matrix: ${{ fromJSON(needs.select-platforms.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
         with:
