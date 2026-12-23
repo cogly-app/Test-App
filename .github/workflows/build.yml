@@ -29,36 +29,6 @@ on:
         default: true
         type: boolean
       build_macos:
-
-# Public build harness. This repository holds the workflow, not Cogly source; the source is
-# checked out from the private repository with a secret token. Manual runs pin a source commit SHA,
-# and tag runs use the matching private tag. Outputs are workflow artifacts; a manual run can opt in
-# to a temporary public release, which is removed after retrieval is confirmed.
-#
-# Standard runners are free on a public repository, which is why the build lives here.
-#
-# Runs on a version tag (v0.1.0) and on demand from the Actions tab.
-on:
-  push:
-    tags:
-      - 'v*'
-  workflow_dispatch:
-    inputs:
-      source_ref:
-        description: Full 40-character commit SHA in the private source repo
-        required: true
-        type: string
-      build_windows:
-        description: Build the Windows package
-        required: false
-        default: true
-        type: boolean
-      build_linux:
-        description: Build the Linux package
-        required: false
-        default: true
-        type: boolean
-      build_macos:
         description: Build the macOS package
         required: false
         default: false
