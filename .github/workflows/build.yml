@@ -1,8 +1,9 @@
 name: build
 
-# Public build harness. This repository contains this workflow file and nothing else: the source
-# is the private repository, checked out at run time with a token kept as a secret. Nothing is
-# published: no release, no push, no gh call. The artifacts are attached to the workflow run.
+# Public build harness. This repository holds the workflow, not Cogly source; the source is
+# checked out from the private repository with a secret token. Manual runs pin a source commit SHA,
+# and tag runs use the matching private tag. Outputs are workflow artifacts; a manual run can opt in
+# to a temporary public release, which is removed after retrieval is confirmed.
 #
 # Standard runners are free on a public repository, which is why the build lives here.
 #
@@ -12,6 +13,16 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Full 40-character commit SHA in the private source repo
+        required: true
+        type: string
+      publish_release:
+        description: Temporarily publish installers publicly for retrieval, then remove the release
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -25,14 +36,22 @@ jobs:
     name: typecheck and tests
     runs-on: ubuntu-latest
     steps:
+      - name: validate pinned source ref for manual runs
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          SOURCE_REF: ${{ github.event.inputs.source_ref }}
+        run: |
+          if [[ ! "$SOURCE_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::source_ref must be a full 40-character commit SHA."
+            exit 1
+          fi
       - uses: actions/checkout@v4
         with:
-          # Batch 337: this public repository holds the workflow and nothing else. The source is the
-          # private repository, checked out with a token kept as a secret, at the same tag name, so a
-          # tag here names the same commit there. persist-credentials is off so the token is not left
-          # in .git/config for later steps to find.
+          # Manual runs use the supplied immutable commit SHA; tag pushes use the matching private tag.
+          # persist-credentials is off so the private-source token is not left in .git/config.
           repository: cogly-app/cogly-push-test-20261218
-          ref: ${{ github.ref_name }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.source_ref || github.ref_name }}
           token: ${{ secrets.SOURCE_TOKEN }}
           persist-credentials: false
           fetch-depth: 1
@@ -82,12 +101,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # Batch 337: this public repository holds the workflow and nothing else. The source is the
-          # private repository, checked out with a token kept as a secret, at the same tag name, so a
-          # tag here names the same commit there. persist-credentials is off so the token is not left
-          # in .git/config for later steps to find.
+          # Manual runs use the supplied immutable commit SHA; tag pushes use the matching private tag.
+          # persist-credentials is off so the private-source token is not left in .git/config.
           repository: cogly-app/cogly-push-test-20261218
-          ref: ${{ github.ref_name }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.source_ref || github.ref_name }}
           token: ${{ secrets.SOURCE_TOKEN }}
           persist-credentials: false
           fetch-depth: 1
@@ -96,6 +113,46 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - name: build the version-matched Windows sandbox helper
+        if: matrix.name == 'windows'
+        shell: pwsh
+        run: .\scripts\build-sandbox-helper.ps1
+      - name: write and validate the version-38 helper manifest
+        if: matrix.name == 'windows'
+        shell: pwsh
+        env:
+          SOURCE_REF: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.source_ref || github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exePath = (Resolve-Path 'resources/cogly-sandbox-host.exe').Path
+          $sidecarPath = (Resolve-Path 'resources/cogly-sandbox-host.json').Path
+          $sidecar = Get-Content $sidecarPath -Raw | ConvertFrom-Json
+          if ([int]$sidecar.version -ne 38) { throw "Expected helper version 38, got $($sidecar.version)." }
+          if ($sidecar.file -ne 'cogly-sandbox-host.exe') { throw "Unexpected helper filename: $($sidecar.file)." }
+          $hash = (Get-FileHash $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne $sidecar.sha256) { throw 'Helper sidecar SHA-256 does not match the executable.' }
+          $versionLine = & $exePath --version
+          if ($LASTEXITCODE -ne 0 -or $versionLine -ne 'helper-version=38') { throw "Helper handshake did not report version 38: $versionLine" }
+          $manifest = [ordered]@{
+            schema = 1
+            helper = 'cogly-sandbox-host'
+            version = [int]$sidecar.version
+            file = $sidecar.file
+            sha256 = $hash
+            size = [int64]((Get-Item $exePath).Length)
+            url = 'https://raw.githubusercontent.com/cogly-app/cogly-helper/main/cogly-sandbox-host.exe'
+            sidecarUrl = 'https://raw.githubusercontent.com/cogly-app/cogly-helper/main/cogly-sandbox-host.json'
+            builtAt = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+            builtFrom = "private source ref $env:SOURCE_REF"
+            builtBy = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          }
+          $json = $manifest | ConvertTo-Json -Depth 4
+          [IO.File]::WriteAllText('resources/manifest.json', $json + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
+          foreach ($path in @($exePath, $sidecarPath, 'resources/manifest.json')) {
+            $item = Get-Item $path
+            $fileHash = (Get-FileHash $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            Write-Host "file=$($item.Name) size=$($item.Length) sha256=$fileHash"
+          }
       # A tag is the version: v0.2.0 packages as 0.2.0 without editing package.json by hand.
       - name: take the version from the tag
         if: startsWith(github.ref, 'refs/tags/v')
@@ -188,6 +245,17 @@ jobs:
           name: cogly-${{ matrix.name }}-${{ github.ref_name }}
           path: ${{ matrix.artifacts }}
           if-no-files-found: error
+      - name: upload version-38 helper files for publication
+        if: matrix.name == 'windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sandbox-helper-v38-${{ github.run_id }}
+          path: |
+            resources/manifest.json
+            resources/cogly-sandbox-host.exe
+            resources/cogly-sandbox-host.json
+          if-no-files-found: error
+          retention-days: 7
 
   # Batch 331: one checksums file for the whole release, not one per platform. Every installer and
   # bundle the three jobs produced is collected here and hashed into SHA256SUMS-<version>.txt, which
@@ -199,12 +267,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # Batch 337: this public repository holds the workflow and nothing else. The source is the
-          # private repository, checked out with a token kept as a secret, at the same tag name, so a
-          # tag here names the same commit there. persist-credentials is off so the token is not left
-          # in .git/config for later steps to find.
+          # Manual runs use the supplied immutable commit SHA; tag pushes use the matching private tag.
+          # persist-credentials is off so the private-source token is not left in .git/config.
           repository: cogly-app/cogly-push-test-20261218
-          ref: ${{ github.ref_name }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.source_ref || github.ref_name }}
           token: ${{ secrets.SOURCE_TOKEN }}
           persist-credentials: false
           fetch-depth: 1
@@ -213,6 +279,7 @@ jobs:
           node-version: 22
       - uses: actions/download-artifact@v4
         with:
+          pattern: cogly-*
           path: artifacts
           merge-multiple: true
       # Same rule as the packaging jobs: a tag is the version, so the file name matches the files.
@@ -230,3 +297,40 @@ jobs:
           path: artifacts/SHA256SUMS-*.txt
           if-no-files-found: error
           retention-days: 30
+
+  release:
+    name: publish temporary public release
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.publish_release == 'true'
+    needs: checksums
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cogly-*
+          path: release-assets
+          merge-multiple: true
+      - name: create or update temporary release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_REF: ${{ github.event.inputs.source_ref }}
+          RELEASE_TAG: build-${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          assets=(release-assets/*)
+          if ((${#assets[@]} == 0)); then
+            echo "::error::No packaged artifacts were downloaded."
+            exit 1
+          fi
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$RELEASE_TAG" "${assets[@]}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Cogly build $SOURCE_REF" \
+              --notes "Temporary public build from private source commit $SOURCE_REF; delete after retrieval is confirmed." \
+              --target "$GITHUB_SHA"
+          fi
