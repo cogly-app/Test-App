@@ -1,0 +1,102 @@
+name: tts-verify3
+
+# One-off: synthesize one take from each of the three Arabic Qwen3-TTS GGUFs with audio.cpp on a
+# free public runner, keep them as artifacts and copy each wav into its model repo. Manual only.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  speak:
+    name: speak ${{ matrix.dialect }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - dialect: egy
+            repo: abdelfattah-khaled/Qwen3-TTS-12Hz-1.7B-Base-Egy-Arabic-GGUF
+            file: qwen3-tts-12hz-1.7b-egy-arabic-q8_0.gguf
+            speaker: egyptian_speaker
+            language: auto
+            text: إزيك يا صاحبي عامل إيه النهاردة، أنا ساكن في القاهرة وبحب القهوة التركي
+          - dialect: ksa
+            repo: abdelfattah-khaled/Qwen3-TTS-12Hz-1.7B-Base-KSA-Arabic-GGUF
+            file: qwen3-tts-12hz-1.7b-ksa-arabic-q8_0.gguf
+            speaker: ksa_speaker
+            language: arabic
+            text: الحين سويت فنجال قهوة، توني صحيت من النوم
+          - dialect: uae
+            repo: abdelfattah-khaled/Qwen3-TTS-12Hz-1.7B-Base-Emirati-Arabic-GGUF
+            file: qwen3-tts-12hz-1.7b-emirati-arabic-q8_0.gguf
+            speaker: emirati_speaker
+            language: arabic
+            text: كيف كان يومك اليوم؟ إن شاء الله كان مليان خير
+    steps:
+      - name: fetch the portable audio.cpp CPU build
+        run: |
+          set -eux
+          curl -fL --retry 3 -o /tmp/audio.tar.gz \
+            https://github.com/0xShug0/audio.cpp/releases/download/v0.9.9/audio-v0.9.9-bin-ubuntu-x64-cpu-portable.tar.gz
+          mkdir -p /tmp/audio && tar xzf /tmp/audio.tar.gz -C /tmp/audio
+
+      - name: fetch the model from the private repo
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -eux
+          curl -fL --retry 3 -H "Authorization: Bearer ${HF_TOKEN}" \
+            -o /tmp/model.gguf \
+            "https://huggingface.co/${{ matrix.repo }}/resolve/main/${{ matrix.file }}"
+          ls -l /tmp/model.gguf
+          sha256sum /tmp/model.gguf
+
+      - name: synthesize
+        env:
+          TEXT: ${{ matrix.text }}
+        run: |
+          set -eux
+          BIN=$(find /tmp/audio -maxdepth 2 -name 'audiocpp_cli' -type f | head -1)
+          chmod +x "$BIN"
+          cd "$(dirname "$BIN")"
+          ./audiocpp_cli --task tts --family qwen3_tts \
+            --model /tmp/model.gguf --backend cpu --threads 4 \
+            --text "$TEXT" \
+            --speaker "${{ matrix.speaker }}" \
+            --language "${{ matrix.language }}" \
+            --out /tmp/out.wav --metrics
+          ls -l /tmp/out.wav
+          ffprobe -hide_banner /tmp/out.wav || true
+
+      - name: upload the wav as an artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tts-sample-${{ matrix.dialect }}
+          path: /tmp/out.wav
+          if-no-files-found: warn
+
+      - name: copy the wav into the model repo
+        if: always()
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          REPO: ${{ matrix.repo }}
+        run: |
+          set -eux
+          python3 -m pip install --quiet --disable-pip-version-check huggingface_hub
+          python3 - <<'PY'
+          import os
+          from huggingface_hub import HfApi
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          api.upload_file(
+              path_or_fileobj="/tmp/out.wav",
+              path_in_repo="samples/sample.wav",
+              repo_id=os.environ["REPO"],
+          )
+          print("uploaded samples/sample.wav to", os.environ["REPO"])
+          PY
