@@ -18,6 +18,8 @@ on:
         description: Full 40-character commit SHA in the private source repo
         required: true
         type: string
+      # Batch 468: which platforms a manual run builds. Windows and Linux by default; macOS off,
+      # because it is the slow one and the least used. A tag build ignores these and builds all three.
       build_windows:
         description: Build the Windows package
         required: false
@@ -61,18 +63,6 @@ jobs:
             echo "::error::source_ref must be a full 40-character commit SHA."
             exit 1
           fi
-      - name: validate selected package platforms for manual runs
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          BUILD_WINDOWS: ${{ inputs.build_windows }}
-          BUILD_LINUX: ${{ inputs.build_linux }}
-          BUILD_MACOS: ${{ inputs.build_macos }}
-        shell: bash
-        run: |
-          if [[ "$BUILD_WINDOWS" != "true" && "$BUILD_LINUX" != "true" && "$BUILD_MACOS" != "true" ]]; then
-            echo "::error::Select at least one package platform."
-            exit 1
-          fi
       - uses: actions/checkout@v4
         with:
           # Manual runs use the supplied immutable commit SHA; tag pushes use the matching private tag.
@@ -90,42 +80,52 @@ jobs:
       - run: npm run typecheck
       - run: npm test
 
-  select-platforms:
-    name: select package platforms
+  # Batch 468: the matrix is computed here, from the manual selection, and the package job only
+  # consumes it. A job-level `if` cannot read `matrix` (GitHub rejects the workflow), which is what
+  # broke this file; building the matrix first means nothing downstream needs to ask.
+  plan:
+    name: plan the platforms
     needs: verify
     runs-on: ubuntu-latest
     outputs:
-      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      matrix: ${{ steps.pick.outputs.matrix }}
     steps:
-      - id: set-matrix
+      - id: pick
         shell: bash
         env:
-          EVENT_NAME: ${{ github.event_name }}
+          EVENT: ${{ github.event_name }}
           BUILD_WINDOWS: ${{ inputs.build_windows }}
           BUILD_LINUX: ${{ inputs.build_linux }}
           BUILD_MACOS: ${{ inputs.build_macos }}
         run: |
-          entries=()
-          if [[ "$EVENT_NAME" != "workflow_dispatch" || "$BUILD_WINDOWS" == "true" ]]; then
-            entries+=("{\"os\":\"windows-latest\",\"name\":\"windows\",\"command\":\"npx electron-builder --win --publish never\",\"artifacts\":\"dist/*.exe\ndist/*.exe.blockmap\ndist/*.yml\"}")
+          set -euo pipefail
+          windows='"os":"windows-latest","name":"windows","command":"npx electron-builder --win --publish never","artifacts":"dist/*.exe\ndist/*.exe.blockmap\ndist/*.yml"'
+          linux='"os":"ubuntu-latest","name":"linux","command":"npx electron-builder --linux --publish never","artifacts":"dist/*.AppImage\ndist/*.deb\ndist/*.yml"'
+          macos='"os":"macos-latest","name":"macos","command":"npx electron-builder --mac --publish never","artifacts":"dist/*.dmg\ndist/*-mac-*.zip\ndist/*-mac-*.zip.blockmap\ndist/*.yml"'
+          if [[ "$EVENT" != 'workflow_dispatch' ]]; then
+            echo "matrix={\"include\":[{${windows}},{${linux}},{${macos}}]}" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-          if [[ "$EVENT_NAME" != "workflow_dispatch" || "$BUILD_LINUX" == "true" ]]; then
-            entries+=("{\"os\":\"ubuntu-latest\",\"name\":\"linux\",\"command\":\"npx electron-builder --linux --publish never\",\"artifacts\":\"dist/*.AppImage\ndist/*.deb\ndist/*.yml\"}")
+          legs=()
+          [[ "$BUILD_WINDOWS" == 'true' ]] && legs+=("{${windows}}")
+          [[ "$BUILD_LINUX" == 'true' ]] && legs+=("{${linux}}")
+          [[ "$BUILD_MACOS" == 'true' ]] && legs+=("{${macos}}")
+          if [[ ${#legs[@]} -eq 0 ]]; then
+            echo "::error::Select at least one platform to build."
+            exit 1
           fi
-          if [[ "$EVENT_NAME" != "workflow_dispatch" || "$BUILD_MACOS" == "true" ]]; then
-            entries+=("{\"os\":\"macos-latest\",\"name\":\"macos\",\"command\":\"npx electron-builder --mac --publish never\",\"artifacts\":\"dist/*.dmg\ndist/*-mac-*.zip\ndist/*-mac-*.zip.blockmap\ndist/*.yml\"}")
-          fi
-          matrix=$(printf '{"include":[%s]}' "$(IFS=,; echo "${entries[*]}")")
-          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          joined="$(IFS=,; echo "${legs[*]}")"
+          echo "matrix={\"include\":[${joined}]}" >> "$GITHUB_OUTPUT"
 
   package:
     name: package ${{ matrix.name }}
-    needs: [verify, select-platforms]
+    needs: [verify, plan]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.select-platforms.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+      # The legs themselves live in the plan job above.
     steps:
       - uses: actions/checkout@v4
         with:
@@ -290,9 +290,10 @@ jobs:
   # is the file a person runs `sha256sum -c` against after downloading.
   checksums:
     name: checksums for every artifact
-    needs: [verify, package]
-    if: >-
-      always() && !cancelled() && needs.verify.result == 'success'
+    # Batch 468: only after the legs that were actually planned have built. A tag build plans all
+    # three; a manual run plans what was selected.
+    needs: [plan, package]
+    if: ${{ !cancelled() && needs.package.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -312,15 +313,6 @@ jobs:
           pattern: cogly-*
           path: artifacts
           merge-multiple: true
-      - name: fail when no package artifacts are available
-        shell: bash
-        run: |
-          shopt -s nullglob
-          files=(artifacts/*)
-          if ((${#files[@]} == 0)); then
-            echo "::error::No package artifacts were downloaded."
-            exit 1
-          fi
       # Same rule as the packaging jobs: a tag is the version, so the file name matches the files.
       - name: take the version from the tag
         if: startsWith(github.ref, 'refs/tags/v')
@@ -339,11 +331,8 @@ jobs:
 
   release:
     name: publish temporary public release
-    if: >-
-      always() && !cancelled() && github.event_name == 'workflow_dispatch' &&
-      github.event.inputs.publish_release == 'true' && needs.verify.result == 'success' &&
-      needs.checksums.result == 'success'
-    needs: [verify, package, checksums]
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.publish_release && needs.checksums.result == 'success' }}
+    needs: checksums
     runs-on: ubuntu-latest
     permissions:
       contents: write
